@@ -113,7 +113,10 @@ jobs:
           set -euo pipefail
           thread="pr-${PR_NUMBER}-${HEAD_SHA:0:7}"
           echo "RD_THREAD=${thread}" >> "$GITHUB_ENV"
-          rubber-ducky-code --workspace . start "$thread" gate --input request.json > /dev/null
+          # Output is kept in the log, not discarded: rubber-ducky-code reports
+          # failures as a JSON document, and swallowing it leaves a failed run
+          # with nothing to diagnose from.
+          rubber-ducky-code --workspace . start "$thread" gate --input request.json
           # Provider and model must come from the same precedence source, so
           # both are passed as flags here rather than split across env and config.
           # --option takes KEY=JSON, so the URL is JSON-encoded by jq rather
@@ -124,7 +127,7 @@ jobs:
             --provider "$RD_PROVIDER" \
             --model "$RD_MODEL" \
             --option "base_url=$(jq -cn --arg u "$RD_BASE_URL" '$u')" \
-            --api-key-env LLM_PROVIDER_KEY > /dev/null
+            --api-key-env LLM_PROVIDER_KEY
 
       - name: Publish the verdict as a commit status
         run: |
