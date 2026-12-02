@@ -30,8 +30,14 @@ env:
   # Pinned to an exact rubber_ducky commit so a push to its main branch cannot
   # silently change the meaning of this gate.
   RD_REF: f070f1278df11564f9dff42af4d6719a25bafbec
-  RD_PROVIDER: anthropic
-  RD_MODEL: claude-sonnet-5-5
+  # CheaperInference is an OpenAI-compatible gateway, so rubber_ducky's own
+  # "openai" provider is used and only the base URL is redirected. This also
+  # selects the `rubber-ducky[openai]` install extra below.
+  RD_PROVIDER: openai
+  RD_BASE_URL: https://api.cheaperinference.com/v1
+  # The gateway's catalogue changes; confirm against an authenticated
+  # GET /models before relying on this slug.
+  RD_MODEL: gpt-5.4
   # Large diffs cost a lot and review poorly. Past this, fail rather than
   # truncate: a review of part of a diff must not be able to pass the gate.
   MAX_DIFF_BYTES: "200000"
@@ -110,9 +116,14 @@ jobs:
           rubber-ducky-code --workspace . start "$thread" gate --input request.json > /dev/null
           # Provider and model must come from the same precedence source, so
           # both are passed as flags here rather than split across env and config.
+          # --option takes KEY=JSON, so the URL is JSON-encoded by jq rather
+          # than hand-quoted. The credential cannot travel this way: options
+          # are validated to reject secret values, so it goes via
+          # --api-key-env and is read from the environment.
           rubber-ducky-code --workspace . review "$thread" review-1 \
             --provider "$RD_PROVIDER" \
             --model "$RD_MODEL" \
+            --option "base_url=$(jq -cn --arg u "$RD_BASE_URL" '$u')" \
             --api-key-env LLM_PROVIDER_KEY > /dev/null
 
       - name: Publish the verdict as a commit status
