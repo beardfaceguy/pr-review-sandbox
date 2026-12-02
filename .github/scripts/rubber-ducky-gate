@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Publish a rubber_ducky review verdict as a GitHub commit status.
+
+Reads a durable review thread's state via ``rubber-ducky-code status`` and maps
+it onto a commit status for a specific SHA. Mark the status context as a
+required check on the target branch and a pull request cannot merge until the
+reviewer has APPROVED the exact commit under review.
+
+Fails closed: any error posts ``failure`` or ``error``, never ``success``.
+
+Usage:
+    rubber-ducky-gate --repo OWNER/REPO --sha SHA --thread THREAD \
+        [--workspace DIR] [--context NAME] [--target-url URL] [--dry-run]
+
+Requires ``gh`` authenticated with the "Commit statuses" write permission, and
+``rubber-ducky-code`` on PATH.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+
+# A status description is truncated by the GitHub UI past ~140 characters.
+MAX_DESCRIPTION = 140
+
+# Only this one review status may ever produce a passing check.
+PASSING_STATUS = "approved"
+
+# Non-terminal and terminal review statuses mapped onto commit status states.
+# Anything absent from this table is treated as a failure by _classify.
+STATUS_MAP: dict[str, tuple[str, str]] = {
+    "approved": ("success", "Reviewer approved this diff"),
+    "awaiting_review_response": ("pending", "Review started, reviewer has not responded yet"),
+    "awaiting_rebuttal": ("failure", "Reviewer raised blocking concerns"),
+    "awaiting_final_position": ("failure", "Blocking concerns unresolved at final round"),
+    "awaiting_escalation_summary": ("failure", "Escalated: awaiting escalation summary"),
+    "escalated": ("failure", "Escalated to a human after three rounds"),
+    "withdrawn": ("failure", "Review was withdrawn"),
+}
+
+
+class GateError(RuntimeError):
+    """A problem that must surface as a non-passing commit status."""
+
+
+def _run(argv: list[str]) -> str:
+    """Run a command, returning stdout. Raises GateError on failure."""
+    try:
+        completed = subprocess.run(
+            argv, capture_output=True, text=True, check=False
+        )
+    except FileNotFoundError as error:
+        raise GateError(f"command not found: {argv[0]}") from error
+    if completed.returncode != 0:
+        # rubber-ducky-code emits a JSON error document on stderr; prefer its
+        # message over a bare exit code, which is plumbing rather than verdict.
+        detail = (completed.stderr or completed.stdout).strip()
+        try:
+            detail = json.loads(detail).get("error", detail)
+        except (json.JSONDecodeError, AttributeError):
+            pass
+        raise GateError(f"{argv[0]} exited {completed.returncode}: {detail}")
+    return completed.stdout
+
+
+def read_review_state(workspace: str, thread: str) -> dict:
+    """Return the ``state`` object for a review thread."""
+    raw = _run(
+        ["rubber-ducky-code", "--workspace", workspace, "status", thread]
+    )
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise GateError(f"could not parse review state as JSON: {error}") from error
+    state = document.get("state")
+    if not isinstance(state, dict):
+        raise GateError("review state document has no 'state' object")
+    return state
+
+
+def _classify(state: dict) -> tuple[str, str]:
+    """Map a review state onto a (commit status state, description) pair."""
+    status = state.get("status")
+    if not isinstance(status, str):
+        raise GateError("review state has no 'status' field")
+
+    mapped = STATUS_MAP.get(status)
+    if mapped is None:
+        # An unrecognised status must not pass. A new terminal status added
+        # upstream should block until this table is updated deliberately.
+        return "failure", f"Unrecognised review status: {status}"
+
+    commit_state, description = mapped
+
+    # Defence in depth: never pass while blocking concerns remain open, even if
+    # the status somehow claims approval.
+    open_concerns = state.get("open_blocking_concerns") or []
+    if commit_state == "success" and open_concerns:
+        return (
+            "failure",
+            f"Status was {status} but {len(open_concerns)} blocking concern(s) remain open",
+        )
+
+    if commit_state == "failure" and open_concerns:
+        ids = ", ".join(
+            str(c.get("id")) for c in open_concerns if isinstance(c, dict)
+        )
+        if ids:
+            description = f"{description}: {ids}"
+
+    return commit_state, description
+
+
+def post_status(
+    repo: str,
+    sha: str,
+    commit_state: str,
+    description: str,
+    context: str,
+    target_url: str | None,
+    dry_run: bool,
+) -> None:
+    """Create a commit status on the given SHA."""
+    argv = [
+        "gh", "api", "--method", "POST",
+        f"repos/{repo}/statuses/{sha}",
+        "-f", f"state={commit_state}",
+        "-f", f"context={context}",
+        "-f", f"description={description[:MAX_DESCRIPTION]}",
+    ]
+    if target_url:
+        argv += ["-f", f"target_url={target_url}"]
+
+    if dry_run:
+        print(
+            json.dumps(
+                {
+                    "dry_run": True,
+                    "repo": repo,
+                    "sha": sha,
+                    "context": context,
+                    "state": commit_state,
+                    "description": description[:MAX_DESCRIPTION],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return
+
+    _run(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="rubber-ducky-gate")
+    parser.add_argument("--repo", required=True, help="OWNER/REPO")
+    parser.add_argument("--sha", required=True, help="commit SHA under review")
+    parser.add_argument("--thread", required=True, help="rubber_ducky thread id")
+    parser.add_argument("--workspace", default=".", help="review workspace (default: cwd)")
+    parser.add_argument(
+        "--context",
+        default="rubber-ducky/code-review",
+        help="status context; must match the required check name exactly",
+    )
+    parser.add_argument("--target-url", default=None, help="link to the review audit log")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the status that would be posted without calling GitHub",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        state = read_review_state(args.workspace, args.thread)
+        commit_state, description = _classify(state)
+    except GateError as error:
+        # The verdict could not be established, so the check must not pass.
+        commit_state, description = "error", f"Gate could not read review: {error}"
+        print(description, file=sys.stderr)
+
+    try:
+        post_status(
+            args.repo,
+            args.sha,
+            commit_state,
+            description,
+            args.context,
+            args.target_url,
+            args.dry_run,
+        )
+    except GateError as error:
+        print(f"failed to post commit status: {error}", file=sys.stderr)
+        return 1
+
+    print(f"{args.context}: {commit_state} — {description}")
+    # Exit non-zero when the gate is not green, so a calling agent that checks
+    # the exit code also sees the verdict rather than only the status post.
+    return 0 if commit_state == "success" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,149 @@
+name: rubber-ducky review gate
+
+# Runs a single-round rubber_ducky code review against the pull request diff
+# and publishes the verdict as a commit status on the pull request's head SHA.
+#
+# Marking the status context below as a required check means a pull request
+# cannot merge until the reviewer has APPROVED that exact commit. Because a
+# commit status is bound to one SHA, pushing a new commit leaves the new head
+# with no status, so approval never carries forward onto unreviewed code.
+#
+# The workflow deliberately owns the status rather than letting a local agent
+# post it: GITHUB_TOKEN is minted per run by GitHub and is never visible to an
+# agent on a developer machine. Keep "Commit statuses: write" OFF any token an
+# agent holds, or the gate is advisory rather than enforced.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  group: rubber-ducky-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  RD_CONTEXT: rubber-ducky/code-review
+  # Pinned to an exact rubber_ducky commit so a push to its main branch cannot
+  # silently change the meaning of this gate.
+  RD_REF: f070f1278df11564f9dff42af4d6719a25bafbec
+  RD_PROVIDER: anthropic
+  RD_MODEL: claude-sonnet-5-5
+  # Large diffs cost a lot and review poorly. Past this, fail rather than
+  # truncate: a review of part of a diff must not be able to pass the gate.
+  MAX_DIFF_BYTES: "200000"
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    # A pull request from a fork gets no access to secrets, so the reviewer
+    # could not run and the gate would post a misleading result. Skip it and
+    # let the required check stay pending, which blocks the merge anyway.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Check out the head commit
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the pinned reviewer
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet \
+            "rubber-ducky[${RD_PROVIDER}] @ git+https://github.com/beardfaceguy/rubber_ducky@${RD_REF}"
+          rubber-ducky-code --help >/dev/null
+
+      - name: Collect the pull request diff
+        run: |
+          set -euo pipefail
+          gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" > diff.patch
+          size=$(wc -c < diff.patch)
+          echo "diff is ${size} bytes"
+          if [ "$size" -eq 0 ]; then
+            echo "::error::empty diff, nothing to review"
+            exit 1
+          fi
+          if [ "$size" -gt "$MAX_DIFF_BYTES" ]; then
+            echo "::error::diff of ${size} bytes exceeds MAX_DIFF_BYTES=${MAX_DIFF_BYTES}"
+            exit 1
+          fi
+
+      - name: Build the review request
+        run: |
+          set -euo pipefail
+          # Title and body are read from the event payload with jq rather than
+          # interpolated into this script, so their contents cannot be executed
+          # as shell. Both fields must be non-empty for the request to validate.
+          jq -n \
+            --rawfile diff diff.patch \
+            --slurpfile event "$GITHUB_EVENT_PATH" \
+            --arg pr "$PR_NUMBER" \
+            '{
+               task_id: ("PR-" + $pr),
+               title: ($event[0].pull_request.title
+                       | if . == null or . == "" then ("Pull request " + $pr) else . end),
+               proposed_solution: ($event[0].pull_request.body
+                       | if . == null or . == "" then "No description supplied by the author." else . end),
+               relevant_diff: $diff
+             }' > request.json
+          jq -e '.relevant_diff | length > 0' request.json > /dev/null
+
+      - name: Run the review
+        env:
+          LLM_PROVIDER_KEY: ${{ secrets.LLM_PROVIDER_KEY }}
+        run: |
+          set -euo pipefail
+          thread="pr-${PR_NUMBER}-${HEAD_SHA:0:7}"
+          echo "RD_THREAD=${thread}" >> "$GITHUB_ENV"
+          rubber-ducky-code --workspace . start "$thread" gate --input request.json > /dev/null
+          # Provider and model must come from the same precedence source, so
+          # both are passed as flags here rather than split across env and config.
+          rubber-ducky-code --workspace . review "$thread" review-1 \
+            --provider "$RD_PROVIDER" \
+            --model "$RD_MODEL" \
+            --api-key-env LLM_PROVIDER_KEY > /dev/null
+
+      - name: Publish the verdict as a commit status
+        run: |
+          set -euo pipefail
+          python .github/scripts/rubber-ducky-gate \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$HEAD_SHA" \
+            --thread "$RD_THREAD" \
+            --workspace . \
+            --context "$RD_CONTEXT" \
+            --target-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+      - name: Keep the review audit log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rubber-ducky-review-${{ github.event.pull_request.head.sha }}
+          path: rubber_ducky/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Fail the gate explicitly if the review never produced a verdict
+        # Without this, an earlier failure would leave the status absent, which
+        # reads as "still running" rather than "did not pass".
+        if: failure()
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=error \
+            -f context="$RD_CONTEXT" \
+            -f description="Review did not complete; see the workflow run" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --silent
