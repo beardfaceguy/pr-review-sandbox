@@ -22,7 +22,9 @@ permissions:
   statuses: write
 
 concurrency:
-  group: rubber-ducky-review-${{ github.event.pull_request.number }}
+  # Keyed by repository as well as PR number. Concurrency groups are already
+  # scoped per repository, so this is belt-and-braces for a reused workflow.
+  group: rubber-ducky-review-${{ github.repository }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 env:
@@ -55,12 +57,17 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
       - name: Check out the head commit
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           ref: ${{ github.event.pull_request.head.sha }}
+          # This job holds statuses:write. Left persisted, that token sits in
+          # .git/config while the reviewer runs, so anything executing in this
+          # step could post the gate status itself — the exact forgery the gate
+          # is meant to prevent. The steps that need a token get GH_TOKEN.
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
@@ -130,9 +137,11 @@ jobs:
             --api-key-env LLM_PROVIDER_KEY
 
       - name: Publish the verdict as a commit status
+        id: verdict
         run: |
           set -euo pipefail
           python .github/scripts/rubber-ducky-gate \
+            --no-fail \
             --repo "$GITHUB_REPOSITORY" \
             --sha "$HEAD_SHA" \
             --thread "$RD_THREAD" \
@@ -142,7 +151,7 @@ jobs:
 
       - name: Keep the review audit log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: rubber-ducky-review-${{ github.event.pull_request.head.sha }}
           path: rubber_ducky/
@@ -151,8 +160,10 @@ jobs:
 
       - name: Fail the gate explicitly if the review never produced a verdict
         # Without this, an earlier failure would leave the status absent, which
-        # reads as "still running" rather than "did not pass".
-        if: failure()
+        # reads as "still running" rather than "did not pass". It must not run
+        # when the verdict step already posted one: a real "reviewer raised
+        # blockers" result would be overwritten by a generic error.
+        if: failure() && steps.verdict.outcome != 'success'
         run: |
           set -euo pipefail
           gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \

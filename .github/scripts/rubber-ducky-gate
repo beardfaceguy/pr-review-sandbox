@@ -167,6 +167,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--target-url", default=None, help="link to the review audit log")
     parser.add_argument(
+        "--no-fail",
+        action="store_true",
+        help=(
+            "exit 0 whenever a status was posted, whatever the verdict; the "
+            "commit status carries the gate, so a blocking review need not "
+            "also fail the surrounding job"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="print the status that would be posted without calling GitHub",
@@ -196,8 +205,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print(f"{args.context}: {commit_state} — {description}")
-    # Exit non-zero when the gate is not green, so a calling agent that checks
-    # the exit code also sees the verdict rather than only the status post.
+    if args.no_fail:
+        # The status was posted, which is all this step owes the gate. Failing
+        # here would mark the job failed and let a failure handler overwrite an
+        # accurate verdict with a generic error.
+        return 0
+    # Otherwise exit non-zero when the gate is not green, so a calling agent
+    # that checks the exit code sees the verdict and not only the status post.
     return 0 if commit_state == "success" else 1
 
 
