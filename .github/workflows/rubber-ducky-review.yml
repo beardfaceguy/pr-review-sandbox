@@ -1,0 +1,203 @@
+name: rubber-ducky review gate
+
+# Runs a single-round rubber_ducky code review against the pull request diff
+# and publishes the verdict as a commit status on the pull request's head SHA.
+#
+# Marking the status context below as a required check means a pull request
+# cannot merge until the reviewer has APPROVED that exact commit. Because a
+# commit status is bound to one SHA, pushing a new commit leaves the new head
+# with no status, so approval never carries forward onto unreviewed code.
+#
+# The workflow deliberately owns the status rather than letting a local agent
+# post it: GITHUB_TOKEN is minted per run by GitHub and is never visible to an
+# agent on a developer machine. Keep "Commit statuses: write" OFF any token an
+# agent holds, or the gate is advisory rather than enforced.
+#
+# The trigger is pull_request_target, not pull_request, because the two read
+# the workflow definition from different places. Under pull_request the
+# definition comes from the PULL REQUEST'S OWN branch, so anyone who can push
+# a branch can rewrite the job that judges it — edit this file to post success
+# unconditionally and the gate passes. Under pull_request_target the
+# definition comes from the BASE branch, so a pull request cannot alter its
+# own gate; changing it requires a merge to the base, which this gate guards.
+#
+# The cost is that a change to this file does not take effect until it is
+# merged to the base branch. Until then the version already on the base branch
+# is the one that runs.
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  statuses: write
+
+concurrency:
+  # Keyed by repository as well as PR number. Concurrency groups are already
+  # scoped per repository, so this is belt-and-braces for a reused workflow.
+  group: rubber-ducky-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  RD_CONTEXT: rubber-ducky/code-review
+  # Pinned to an exact rubber_ducky commit so a push to its main branch cannot
+  # silently change the meaning of this gate.
+  RD_REF: f070f1278df11564f9dff42af4d6719a25bafbec
+  # CheaperInference is an OpenAI-compatible gateway, so rubber_ducky's own
+  # "openai" provider is used and only the base URL is redirected. This also
+  # selects the `rubber-ducky[openai]` install extra below.
+  RD_PROVIDER: openai
+  RD_BASE_URL: https://api.cheaperinference.com/v1
+  # The gateway's catalogue changes; confirm against an authenticated
+  # GET /models before relying on this slug. Claude models are served over the
+  # OpenAI-compatible surface here, so RD_PROVIDER stays openai.
+  RD_MODEL: claude-opus-5.5
+  # Large diffs cost a lot and review poorly. Past this, fail rather than
+  # truncate: a review of part of a diff must not be able to pass the gate.
+  MAX_DIFF_BYTES: "200000"
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    # Same-repository pull requests only. This guard matters more under
+    # pull_request_target than it did under pull_request: this trigger hands
+    # secrets.LLM_PROVIDER_KEY to a run whose head commit the pull request
+    # author chose, so a fork's pull request must never reach the review step.
+    # A skipped job posts no status, so a required check stays pending and the
+    # merge is blocked anyway — which is the safe direction to fail.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Check out the base branch
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          # The BASE branch, which is this trigger's default, not the pull
+          # request's head. Switching the trigger alone would not be enough:
+          # the verdict step runs .github/scripts/rubber-ducky-gate out of the
+          # checkout, so a head checkout would let a pull request rewrite the
+          # gate script even though it can no longer rewrite this workflow.
+          #
+          # Nothing here needs the head working tree. The diff comes from the
+          # API via `gh pr diff`, so the pull request's files are never placed
+          # on disk and never executed.
+          #
+          # This job holds statuses:write. Left persisted, that token sits in
+          # .git/config while the reviewer runs, so anything executing in this
+          # step could post the gate status itself — the exact forgery the gate
+          # is meant to prevent. The steps that need a token get GH_TOKEN.
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install the pinned reviewer
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet \
+            "rubber-ducky[${RD_PROVIDER}] @ git+https://github.com/beardfaceguy/rubber_ducky@${RD_REF}"
+          rubber-ducky-code --help >/dev/null
+
+      - name: Collect the pull request diff
+        run: |
+          set -euo pipefail
+          gh pr diff "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" > diff.patch
+          size=$(wc -c < diff.patch)
+          echo "diff is ${size} bytes"
+          if [ "$size" -eq 0 ]; then
+            echo "::error::empty diff, nothing to review"
+            exit 1
+          fi
+          if [ "$size" -gt "$MAX_DIFF_BYTES" ]; then
+            echo "::error::diff of ${size} bytes exceeds MAX_DIFF_BYTES=${MAX_DIFF_BYTES}"
+            exit 1
+          fi
+
+      - name: Build the review request
+        run: |
+          set -euo pipefail
+          # Title and body are read from the event payload with jq rather than
+          # interpolated into this script, so their contents cannot be executed
+          # as shell. Both fields must be non-empty for the request to validate.
+          jq -n \
+            --rawfile diff diff.patch \
+            --slurpfile event "$GITHUB_EVENT_PATH" \
+            --arg pr "$PR_NUMBER" \
+            '{
+               task_id: ("PR-" + $pr),
+               title: ($event[0].pull_request.title
+                       | if . == null or . == "" then ("Pull request " + $pr) else . end),
+               proposed_solution: ($event[0].pull_request.body
+                       | if . == null or . == "" then "No description supplied by the author." else . end),
+               relevant_diff: $diff
+             }' > request.json
+          jq -e '.relevant_diff | length > 0' request.json > /dev/null
+
+      - name: Run the review
+        env:
+          LLM_PROVIDER_KEY: ${{ secrets.LLM_PROVIDER_KEY }}
+        run: |
+          set -euo pipefail
+          thread="pr-${PR_NUMBER}-${HEAD_SHA:0:7}"
+          echo "RD_THREAD=${thread}" >> "$GITHUB_ENV"
+          # Output is kept in the log, not discarded: rubber-ducky-code reports
+          # failures as a JSON document, and swallowing it leaves a failed run
+          # with nothing to diagnose from.
+          # --workspace is the base checkout, so a rubber_ducky config file
+          # carried by the pull request is not present here. Even if one were,
+          # passing --provider and --model as flags makes rubber_ducky discard
+          # file-sourced values outright, so the reviewer cannot be redirected
+          # to another model or endpoint by the code under review.
+          rubber-ducky-code --workspace . start "$thread" gate --input request.json
+          # Provider and model must come from the same precedence source, so
+          # both are passed as flags here rather than split across env and config.
+          # --option takes KEY=JSON, so the URL is JSON-encoded by jq rather
+          # than hand-quoted. The credential cannot travel this way: options
+          # are validated to reject secret values, so it goes via
+          # --api-key-env and is read from the environment.
+          rubber-ducky-code --workspace . review "$thread" review-1 \
+            --provider "$RD_PROVIDER" \
+            --model "$RD_MODEL" \
+            --option "base_url=$(jq -cn --arg u "$RD_BASE_URL" '$u')" \
+            --api-key-env LLM_PROVIDER_KEY
+
+      - name: Publish the verdict as a commit status
+        id: verdict
+        run: |
+          set -euo pipefail
+          python .github/scripts/rubber-ducky-gate \
+            --no-fail \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$HEAD_SHA" \
+            --thread "$RD_THREAD" \
+            --workspace . \
+            --context "$RD_CONTEXT" \
+            --target-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+      - name: Keep the review audit log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rubber-ducky-review-${{ github.event.pull_request.head.sha }}
+          path: rubber_ducky/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Fail the gate explicitly if the review never produced a verdict
+        # Without this, an earlier failure would leave the status absent, which
+        # reads as "still running" rather than "did not pass". It must not run
+        # when the verdict step already posted one: a real "reviewer raised
+        # blockers" result would be overwritten by a generic error.
+        if: failure() && steps.verdict.outcome != 'success'
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=error \
+            -f context="$RD_CONTEXT" \
+            -f description="Review did not complete; see the workflow run" \
+            -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --silent
