@@ -12,9 +12,21 @@ name: rubber-ducky review gate
 # post it: GITHUB_TOKEN is minted per run by GitHub and is never visible to an
 # agent on a developer machine. Keep "Commit statuses: write" OFF any token an
 # agent holds, or the gate is advisory rather than enforced.
+#
+# The trigger is pull_request_target, not pull_request, because the two read
+# the workflow definition from different places. Under pull_request the
+# definition comes from the PULL REQUEST'S OWN branch, so anyone who can push
+# a branch can rewrite the job that judges it — edit this file to post success
+# unconditionally and the gate passes. Under pull_request_target the
+# definition comes from the BASE branch, so a pull request cannot alter its
+# own gate; changing it requires a merge to the base, which this gate guards.
+#
+# The cost is that a change to this file does not take effect until it is
+# merged to the base branch. Until then the version already on the base branch
+# is the one that runs.
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, reopened, synchronize, ready_for_review]
 
 permissions:
@@ -48,20 +60,31 @@ env:
 jobs:
   review:
     runs-on: ubuntu-latest
-    # A pull request from a fork gets no access to secrets, so the reviewer
-    # could not run and the gate would post a misleading result. Skip it and
-    # let the required check stay pending, which blocks the merge anyway.
+    # Same-repository pull requests only. This guard matters more under
+    # pull_request_target than it did under pull_request: this trigger hands
+    # secrets.LLM_PROVIDER_KEY to a run whose head commit the pull request
+    # author chose, so a fork's pull request must never reach the review step.
+    # A skipped job posts no status, so a required check stays pending and the
+    # merge is blocked anyway — which is the safe direction to fail.
     if: github.event.pull_request.head.repo.full_name == github.repository
     env:
       GH_TOKEN: ${{ github.token }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
-      - name: Check out the head commit
+      - name: Check out the base branch
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
-          fetch-depth: 0
-          ref: ${{ github.event.pull_request.head.sha }}
+          # The BASE branch, which is this trigger's default, not the pull
+          # request's head. Switching the trigger alone would not be enough:
+          # the verdict step runs .github/scripts/rubber-ducky-gate out of the
+          # checkout, so a head checkout would let a pull request rewrite the
+          # gate script even though it can no longer rewrite this workflow.
+          #
+          # Nothing here needs the head working tree. The diff comes from the
+          # API via `gh pr diff`, so the pull request's files are never placed
+          # on disk and never executed.
+          #
           # This job holds statuses:write. Left persisted, that token sits in
           # .git/config while the reviewer runs, so anything executing in this
           # step could post the gate status itself — the exact forgery the gate
@@ -124,6 +147,11 @@ jobs:
           # Output is kept in the log, not discarded: rubber-ducky-code reports
           # failures as a JSON document, and swallowing it leaves a failed run
           # with nothing to diagnose from.
+          # --workspace is the base checkout, so a rubber_ducky config file
+          # carried by the pull request is not present here. Even if one were,
+          # passing --provider and --model as flags makes rubber_ducky discard
+          # file-sourced values outright, so the reviewer cannot be redirected
+          # to another model or endpoint by the code under review.
           rubber-ducky-code --workspace . start "$thread" gate --input request.json
           # Provider and model must come from the same precedence source, so
           # both are passed as flags here rather than split across env and config.
