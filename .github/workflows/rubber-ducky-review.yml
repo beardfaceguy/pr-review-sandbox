@@ -38,8 +38,9 @@ env:
   RD_PROVIDER: openai
   RD_BASE_URL: https://api.cheaperinference.com/v1
   # The gateway's catalogue changes; confirm against an authenticated
-  # GET /models before relying on this slug.
-  RD_MODEL: gpt-5.4
+  # GET /models before relying on this slug. Claude models are served over the
+  # OpenAI-compatible surface here, so RD_PROVIDER stays openai.
+  RD_MODEL: claude-opus-5.5
   # Large diffs cost a lot and review poorly. Past this, fail rather than
   # truncate: a review of part of a diff must not be able to pass the gate.
   MAX_DIFF_BYTES: "200000"
