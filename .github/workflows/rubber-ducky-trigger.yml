@@ -1,0 +1,41 @@
+name: rubber-ducky review trigger
+
+# This workflow exists only to fire the `workflow_run` event that starts the
+# real gate in rubber-ducky-review.yml. It is deliberately inert.
+#
+# Its definition comes from the PULL REQUEST'S branch, so the pull request
+# author controls it. That is safe here because this job holds no secrets and
+# a read-only token, so there is nothing for it to misuse. Rewriting it buys
+# nothing, and deleting it is the safe direction to fail: no run means no
+# `workflow_run` event, which means no gate status, which leaves a required
+# check pending and blocks the merge.
+#
+# Everything that needs a credential, and the status post itself, happens in
+# rubber-ducky-review.yml, whose definition is read from the default branch
+# and cannot be changed by a pull request.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+# No write access to anything. The gate's own job requests statuses:write.
+permissions: {}
+
+concurrency:
+  group: rubber-ducky-trigger-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  request-review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record what is to be reviewed
+        # No checkout: the pull request's files are not needed here, and this
+        # job must not run anything the pull request supplies. The SHA arrives
+        # through env rather than being interpolated into the script, matching
+        # the gate's own rule about never expanding event data into a shell.
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          echo "requesting a review of ${HEAD_SHA}"
