@@ -35,3 +35,6 @@ is to stop the gate posting, which blocks rather than passes.
 The code under review is never written to disk in the credentialed job and
 never executed: the diff is fetched from the API, and nothing passes between
 the two workflows through artifacts.
+
+The context name is `rubber-ducky/code-review`; it is a required status check
+on `main`, so a commit with no verdict on it cannot be merged.
