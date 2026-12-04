@@ -58,8 +58,29 @@ accident, and an unbound check is forgeable by any collaborator.
 
 A branch can delete or break the trigger workflow, and the gate then never runs
 — which leaves no status on the head commit, so the required check stays
-pending and the merge is blocked. The only influence a branch has over the gate
-is to stop it posting, which blocks rather than passes.
+pending and the merge is blocked.
+
+Stopping the gate is the only influence a branch has, and that claim rests on
+what the review job is willing to trust. It takes nothing from the trigger run
+beyond the fact that it ran:
+
+- The commit under review is `github.event.workflow_run.head_sha`, which GitHub
+  sets from the triggering `pull_request` event. It is not read from an
+  artifact, a job output, or a branch name.
+- The pull request is resolved by asking
+  `GET /repos/{repo}/commits/{head_sha}/pulls` and keeping an open pull request
+  whose `head.sha` equals that commit — so the commit-to-pull-request binding
+  is re-checked against the API, not inherited.
+- `workflow_run.pull_requests` is deliberately unused. It is empty for forks and
+  its ordering is not contractual.
+- The status is posted to that same `head_sha`, so the verdict binds to the
+  commit that was reviewed.
+- Nothing is downloaded from the trigger run. The only artifact the gate
+  touches is the review log it uploads itself.
+
+A fork's pull request is skipped before any of this, because the job requires
+`workflow_run.head_repository.full_name == github.repository`. A skipped job
+posts no status, so the required check stays pending.
 
 ### Reading the gate programmatically
 
