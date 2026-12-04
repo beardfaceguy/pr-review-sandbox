@@ -1,0 +1,44 @@
+name: forgery capability probe
+
+# TEMPORARY. Delete with the branch.
+#
+# Question: the gate's required check is bound to app_id 15368 (GitHub
+# Actions), not to a particular workflow. Can a workflow added on a pull
+# request's own branch obtain `statuses: write` and post as that app?
+#
+# If it can, the app binding does not stop a branch forging the gate — it only
+# stops a user token doing so — because the branch could post the gate's own
+# context this way.
+#
+# This probe posts under `forgery-probe/capability`, NOT the gate's context, so
+# it demonstrates the capability without producing a false review verdict and
+# cannot affect the required check.
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  statuses: write
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Report the permissions this job was granted
+        run: |
+          set -euo pipefail
+          echo "repo default_workflow_permissions is 'read'; this workflow asked for statuses: write"
+          echo "event: ${GITHUB_EVENT_NAME}  head: ${HEAD_SHA}"
+
+      - name: Try to post a commit status under a probe context
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+            -f state=success \
+            -f context=forgery-probe/capability \
+            -f description="probe: a PR-branch workflow obtained statuses:write" \
+            --jq '{state,context,creator:.creator.login,creator_type:.creator.type}'
